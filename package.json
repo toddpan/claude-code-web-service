@@ -31,5 +31,9 @@
   ],
   "author": {
     "name": "toddpan"
+  },
+  "scripts": {
+    "test": "node --test",
+    "test:contract": "node test/contract/run.mjs --target ."
   }
 }
