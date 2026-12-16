@@ -1,4 +1,4 @@
-// @web-service-contract v0.1.0 — 自 agent-web-service/packages/web-service-contract 快照（来源: suites/model-config.check.mjs）。
+// @web-service-contract v0.1.1 — 自 agent-web-service/packages/web-service-contract 快照（来源: suites/model-config.check.mjs）。
 // 请勿手改；重新生成请运行 agent-web-service/scripts/sync-contract.mjs <插件目录>。
 // suites/model-config.check.mjs — 管理员面模型配置（契约 3.4）
 //

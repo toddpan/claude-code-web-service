@@ -1,4 +1,4 @@
-// @web-service-contract v0.1.0 — 自 agent-web-service/packages/web-service-contract 快照（来源: run.mjs）。
+// @web-service-contract v0.1.1 — 自 agent-web-service/packages/web-service-contract 快照（来源: run.mjs）。
 // 请勿手改；重新生成请运行 agent-web-service/scripts/sync-contract.mjs <插件目录>。
 // run.mjs — 契约一致性运行器（自包含：import 同目录 suites/ 与 contract/）
 //

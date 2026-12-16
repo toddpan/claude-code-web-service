@@ -1,4 +1,4 @@
-// @web-service-contract v0.1.0 — 自 agent-web-service/packages/web-service-contract 快照（来源: checks.index.mjs）。
+// @web-service-contract v0.1.1 — 自 agent-web-service/packages/web-service-contract 快照（来源: checks.index.mjs）。
 // 请勿手改；重新生成请运行 agent-web-service/scripts/sync-contract.mjs <插件目录>。
 // checks.index.mjs — 契约检查项汇总 + 微型断言器
 //

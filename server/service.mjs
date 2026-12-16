@@ -59,20 +59,21 @@ async function main() {
   await mkdir(dataDir, { recursive: true })
   await initLog()
   const cfg = await loadConfig()
-  if (cliArgs.port) cfg.port = cliArgs.port
+  if (Number.isInteger(cliArgs.port) && cliArgs.port >= 0) cfg.port = cliArgs.port // 含 --port 0（随机端口）
   const prefix = cfg.pathPrefix || '/api/v1'
 
   const app = await createApp({ cfg, dataDir, log: (level, msg, extra) => log(level, msg, extra) })
   const { engine, keyStore } = app
 
-  await app.listen({ port: cfg.port, bind: cfg.bind })
+  const listened = await app.listen({ port: cfg.port, bind: cfg.bind })
+  if (listened?.port) cfg.port = listened.port // port 0（随机端口）时回填真实端口，日志/状态接口读到实际值
   log('info', `claude-code-web-service ${SERVICE_VERSION} listening on http://${cfg.bind}:${cfg.port}${prefix}`)
   log('info', `data dir: ${dataDir} | config: ${configPath} | allowRemote=${cfg.allowRemote} | defaultMode=${cfg.defaultMode} | auth=${keyStore.isEnforced()}`)
 
   const shutdown = sig => {
     log('info', `received ${sig}, shutting down`)
-    engine.stop()
-    app.server.close(() => process.exit(0))
+    // app.close() = engine.stop + server.close + onenatRelay.close（停止受管的 onenat-client）
+    app.close().then(() => process.exit(0)).catch(() => process.exit(0))
     setTimeout(() => process.exit(0), 3000).unref()
   }
   process.on('SIGTERM', () => shutdown('SIGTERM'))

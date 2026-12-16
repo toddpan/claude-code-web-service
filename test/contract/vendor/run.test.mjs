@@ -1,4 +1,4 @@
-// @web-service-contract v0.1.0 — 自 agent-web-service/packages/web-service-contract 快照（来源: vendor/run.test.mjs）。
+// @web-service-contract v0.1.1 — 自 agent-web-service/packages/web-service-contract 快照（来源: vendor/run.test.mjs）。
 // 请勿手改；重新生成请运行 agent-web-service/scripts/sync-contract.mjs <插件目录>。
 // vendor/run.test.mjs — node --test 入口（快照到插件 test/contract/vendor/ 后使用）
 //

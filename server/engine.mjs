@@ -19,7 +19,7 @@
 // turn.completed / turn.failed），路由层因此几乎不需要改动。
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
-import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import os from 'node:os'
 import path from 'node:path'
@@ -61,9 +61,10 @@ export const PERMISSION_PRESET_ALIASES = {
 class ClaudeSession {
   /**
    * @param {ClaudeEngine} engine
-   * @param {object} opts cwd 必填；resumeId 提供时以 --resume 续接
+   * @param {object} opts cwd 必填；resumeId 提供时以 --resume 续接；
+   *   systemPrompt 提供时以 --append-system-prompt-file 注入会话级追加系统提示
    */
-  constructor(engine, { cwd, resumeId, mode, model, effort, name, publicId } = {}) {
+  constructor(engine, { cwd, resumeId, mode, model, effort, name, publicId, systemPrompt } = {}) {
     this.engine = engine
     this.cwd = cwd
     this.resumeId = resumeId || null
@@ -75,6 +76,8 @@ class ClaudeSession {
     this.model = model || ''
     this.effort = effort || ''
     this.name = name || ''
+    /** 本进程 spawn 时实际注入的追加系统提示文本（'' = 未注入；applySystemPrompt 据此免重启） */
+    this.appliedSystemPrompt = systemPrompt || ''
     this.alive = false
     this.child = null
     this.stdin = null
@@ -105,6 +108,12 @@ class ClaudeSession {
     if (this.model) args.push('--model', this.model)
     if (this.effort) args.push('--effort', this.effort)
     if (this.name) args.push('--name', this.name)
+    // 会话级追加系统提示：用文件变体（--append-system-prompt-file）避免提示词进 argv 被 ps 看到。
+    // 文件由引擎落盘为 0600 权限，删除会话时清理。
+    if (this.appliedSystemPrompt) {
+      const file = this.engine.writeSystemPromptFile(this.publicId, this.appliedSystemPrompt)
+      if (file) args.push('--append-system-prompt-file', file)
+    }
     const env = claudeEnv(this.requestedMode)
     this.engine.log('info', `claude spawn: ${this.engine.claudeBin} ${args.join(' ')} (cwd=${this.cwd}${env.IS_SANDBOX ? ', IS_SANDBOX=1(root)' : ''})`)
 
@@ -424,12 +433,14 @@ export class ClaudeEngine extends EventEmitter {
    * @param {boolean} [opts.streamPartial] 是否 --include-partial-messages（token 级流式）
    * @param {number} [opts.sessionIdleTimeoutMs] 空闲进程回收（0=不回收）
    * @param {number} [opts.maxSessions] 并发会话进程上限
+   * @param {object} [opts.systemPromptStore] 共享模块 SessionSystemPromptStore（期望状态单一事实来源；
+   *   提供 peek(sessionId) 供复活进程时装配 --append-system-prompt-file）
    */
   constructor({
     claudeBin = 'claude', cwd, dataDir, log = () => {}, requestTimeoutMs = 120_000,
     defaultMode = 'default', defaultModel = '', streamPartial = true,
     sessionIdleTimeoutMs = 30 * 60_000, maxSessions = 32, interactionTimeoutMs = 10 * 60_000,
-    turnStallTimeoutMs = 180_000, startupStallMs = 30_000,
+    turnStallTimeoutMs = 180_000, startupStallMs = 30_000, systemPromptStore = null,
   } = {}) {
     super()
     this.claudeBin = claudeBin
@@ -445,6 +456,8 @@ export class ClaudeEngine extends EventEmitter {
     this.interactionTimeoutMs = interactionTimeoutMs
     this.turnStallTimeoutMs = Number(turnStallTimeoutMs) > 0 ? Number(turnStallTimeoutMs) : 180_000
     this.startupStallMs = Number(startupStallMs) > 0 ? Number(startupStallMs) : 30_000
+    /** 会话级追加系统提示的期望状态存储（共享模块；空则该能力退化为基础支持） */
+    this.systemPromptStore = systemPromptStore
     /** 启动看门狗已用掉重建机会的会话（每会话每服务生命周期一次） */
     this.startupRetryDone = new Set()
 
@@ -471,6 +484,9 @@ export class ClaudeEngine extends EventEmitter {
   }
 
   get running() { return true } // 服务进程本身即引擎宿主（对齐 system/status 字段语义）
+
+  /** 宿主能力位：Claude Code CLI 支持 --append-system-prompt[-file]（2.1.x 实测）→ 原生生效 */
+  get supportsSystemPrompt() { return true }
 
   ensureReady() { return Promise.resolve() }
 
@@ -528,7 +544,7 @@ export class ClaudeEngine extends EventEmitter {
 
   // ---- 会话生命周期 ---------------------------------------------------------
 
-  async createSession({ workspacePath, mode, model, thoughtLevel, title, sessionId } = {}) {
+  async createSession({ workspacePath, mode, model, thoughtLevel, title, sessionId, systemPrompt } = {}) {
     if (!workspacePath) throw new EngineError('workspacePath is required', { code: 'INVALID_PARAMS' })
     if (this.sessions.size >= this.maxSessions) {
       throw new EngineError(`concurrent session limit reached (${this.maxSessions})`, { code: 'TOO_MANY_SESSIONS' })
@@ -544,6 +560,7 @@ export class ClaudeEngine extends EventEmitter {
       model: model || this.defaultModel || '',
       effort: thoughtLevel || '',
       name: title || '',
+      systemPrompt: systemPrompt || this.systemPromptStore?.peek?.(publicId) || '',
     })
     await this.#startOnce(publicId, () => session)
     this.modeState.set(publicId, { mode: session.requestedMode })
@@ -597,6 +614,7 @@ export class ClaudeEngine extends EventEmitter {
       mode: meta.mode || this.defaultMode,
       model: meta.model || this.defaultModel || '',
       effort: meta.effort || '',
+      systemPrompt: this.systemPromptStore?.peek?.(alias) || '',
     })
     await this.#startOnce(alias, () => session)
     this.modeState.set(alias, { mode: session.requestedMode })
@@ -927,6 +945,65 @@ export class ClaudeEngine extends EventEmitter {
 
   effectiveMode(sessionId) {
     return this.modeState.get(sessionId)?.mode || this.index.get(sessionId)?.mode || null
+  }
+
+  // ---- 会话级追加系统提示（契约 3.1；--append-system-prompt-file 原生生效） ---------------
+
+  #systemPromptDir() { return path.join(this.dataDir, 'system-prompts') }
+
+  /** 会话 id → 安全文件名（sessionId 服务侧生成，这里兜底防路径穿越） */
+  #systemPromptFile(sessionId) {
+    const safe = String(sessionId).replace(/[^A-Za-z0-9._-]/g, '_')
+    return path.join(this.#systemPromptDir(), `${safe}.txt`)
+  }
+
+  /**
+   * 把追加提示落盘为 0600 临时文件并返回路径（spawn 参数用）。
+   * text 为空时删除文件并返回 undefined（清空态）。
+   */
+  writeSystemPromptFile(sessionId, text) {
+    const file = this.#systemPromptFile(sessionId)
+    try {
+      if (!text) {
+        rmSync(file, { force: true })
+        return undefined
+      }
+      mkdirSync(this.#systemPromptDir(), { recursive: true })
+      writeFileSync(file, String(text), { mode: 0o600 })
+      return file
+    } catch (e) {
+      this.log('warn', `write system prompt file failed session=${sessionId}: ${e.message}`)
+      return undefined
+    }
+  }
+
+  /** 会话删除时清理提示文件（幂等、尽力而为） */
+  clearSystemPrompt(sessionId) {
+    try { rmSync(this.#systemPromptFile(sessionId), { force: true }) } catch { /* 尽力而为 */ }
+  }
+
+  /**
+   * 宿主原生生效钩子（共享模块 onApply 调用）：
+   * - 落盘提示文件（spawn 装配 --append-system-prompt-file 用）；
+   * - 进程空闲且未以同文本启动 → 结束该进程，下一次 prompt 以新提示 --resume 复活；
+   * - 回合进行中 → 抛错（共享模块把 applied 置 false 并带 reason，不得谎报）。
+   * @param {string} sessionId
+   * @param {string} text 规范化后的追加提示；'' = 清除
+   */
+  async applySystemPrompt(sessionId, text) {
+    const s = this.sessions.get(sessionId)
+    if (s && s.alive && s.turnActive && s.appliedSystemPrompt !== text) {
+      throw new EngineError('当前回合进行中，追加系统提示将在下一回合起生效', { code: 'TURN_ACTIVE' })
+    }
+    const file = this.writeSystemPromptFile(sessionId, text)
+    if (s && s.alive && s.appliedSystemPrompt !== text) {
+      // 空闲：回收进程使新提示生效（历史在 transcript，--resume 无损复活）
+      this.log('info', `system prompt changed, recycling session process ${sessionId} to apply it on next turn`)
+      s.close({ timeoutMs: 0 })
+      this.sessions.delete(sessionId)
+    } else if (file && s && s.alive) {
+      s.appliedSystemPrompt = text // 同文本重复设置：无需重启
+    }
   }
 
   // ---- 问答桥（权限 / AskUserQuestion） -------------------------------------

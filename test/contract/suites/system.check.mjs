@@ -1,4 +1,4 @@
-// @web-service-contract v0.1.0 — 自 agent-web-service/packages/web-service-contract 快照（来源: suites/system.check.mjs）。
+// @web-service-contract v0.1.1 — 自 agent-web-service/packages/web-service-contract 快照（来源: suites/system.check.mjs）。
 // 请勿手改；重新生成请运行 agent-web-service/scripts/sync-contract.mjs <插件目录>。
 // suites/system.check.mjs — 系统状态 / 更新 / 机器指纹（契约 3.6）
 //

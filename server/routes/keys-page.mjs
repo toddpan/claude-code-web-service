@@ -3,16 +3,35 @@
 // 安全约定：页面本身不含密钥；数据全走 /api-keys*；本机（回环）访问免管理令牌直接管理，
 // 远程（adminRemoteAccess 放开）时接口返回 401，页面才弹出管理令牌闸门；令牌只存 localStorage；
 // 新建/轮换成功后一次性弹层展示完整 Key，关闭即从 DOM 清除；列表「复制」走 reveal 现取现用。
+// 0.3.0：双标签（基础服务 + 公网中继 · oneNat），中继片段来自共享模块 server/onenat-relay/page.mjs。
+import {
+  renderOnenatRelayTab,
+  renderOnenatRelayTabButton,
+  renderOnenatRelayBridgeBanner,
+  renderOnenatRelayPublicRow,
+} from '../onenat-relay/page.mjs'
 
-export function generateApiKeysHtml(prefix, adminTokenPath = '', embed = false, serviceVersion = '0.2.0') {
+export function generateApiKeysHtml(prefix, adminTokenPath = '', embed = false, serviceVersion = '0.2.0', relayOpts = {}) {
   const escapeHtml = value => String(value).replace(/[&<>"']/g, ch => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   }[ch]))
   const base = escapeHtml(prefix)
   const jsBase = JSON.stringify(prefix)
-  const tokenPath = escapeHtml(adminTokenPath || '~/.zcode/zcode-web-service/admin-token')
-  const jsTokenPath = JSON.stringify(adminTokenPath || '~/.zcode/zcode-web-service/admin-token')
+  const tokenPath = escapeHtml(adminTokenPath || '~/.claude/claude-code-web-service/admin-token')
+  const jsTokenPath = JSON.stringify(adminTokenPath || '~/.claude/claude-code-web-service/admin-token')
   const version = escapeHtml(serviceVersion)
+
+  // oneNat 中继片段：tablist 按钮 / 基础页引导条与公网地址行 / 主面板（自带样式与脚本）
+  const relayTabButtonHtml = renderOnenatRelayTabButton()
+  const relayBridgeHtml = renderOnenatRelayBridgeBanner()
+  const relayPublicRowHtml = renderOnenatRelayPublicRow()
+  const relayTabHtml = renderOnenatRelayTab({
+    prefix,
+    defaultServerUrl: relayOpts.defaultServerUrl,
+    hostLabel: relayOpts.hostLabel || 'claude-code-web-service',
+    cliName: relayOpts.cliName || 'claude-code-onenat',
+    publicApiUrl: relayOpts.publicApiUrl || '',
+  })
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -20,7 +39,7 @@ export function generateApiKeysHtml(prefix, adminTokenPath = '', embed = false, 
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="robots" content="noindex, nofollow">
-  <title>API Key 管理 · ZCode Web Service</title>
+  <title>API Key 管理 · Claude Code Web Service</title>
   <style>
     /* ---- HARNESS 设计令牌（镜像 dsh-web-service page-theme.ts）---- */
     :root {
@@ -272,7 +291,7 @@ export function generateApiKeysHtml(prefix, adminTokenPath = '', embed = false, 
     <header class="page-header">
       <div>
         <h1>API Key 管理 <span class="version-tag">v${version}</span></h1>
-        <div class="subtitle">在此管理第三方程序调用 ZCode API 时使用的访问密钥 &bull; 基础前缀 <code class="inline">${base}</code></div>
+        <div class="subtitle">在此管理第三方程序调用 Claude Code API 时使用的访问密钥 &bull; 基础前缀 <code class="inline">${base}</code></div>
       </div>
       <div style="display:flex; gap:10px; flex-wrap:wrap;">
         <a href="${base}/docs/reference" target="_blank" rel="noopener noreferrer" class="btn btn-ghost" style="text-decoration:none;"><span>&lt;&gt; SWAGGER</span></a>
@@ -281,7 +300,17 @@ export function generateApiKeysHtml(prefix, adminTokenPath = '', embed = false, 
       </div>
     </header>
 
+    <!-- 顶层标签（基础服务 / 公网中继 · oneNat；切换由中继片段脚本提供） -->
+    <div class="main-tabs" role="tablist" aria-label="设置分区">
+      <button class="main-tab" type="button" id="mainTab-basic" role="tab" aria-selected="true" aria-controls="basicPanel" onclick="switchMainTab('basic')"><span>基础服务</span></button>
+      ${relayTabButtonHtml}
+    </div>
+
+    <div id="basicPanel" role="tabpanel" aria-labelledby="mainTab-basic">
     <div id="bannerSlot"></div>
+
+    ${relayPublicRowHtml}
+    ${relayBridgeHtml}
 
     <!-- 管理令牌闸门（仅远程访问触发：接口返回 401 时才显示；本机访问不出现） -->
     <section id="gateCard" class="card" style="display:none;">
@@ -375,6 +404,7 @@ export function generateApiKeysHtml(prefix, adminTokenPath = '', embed = false, 
         </p>
       </div>
     </div>
+    </div><!-- /basicPanel -->
   </div>
 
   <!-- 新建 -->
@@ -1112,10 +1142,19 @@ export function generateApiKeysHtml(prefix, adminTokenPath = '', embed = false, 
     }
 
     function renderCurl() {
+      // oneNat 公网地址在线时自动启用（currentRelayApiUrl 由中继片段脚本提供；缺失/未在线回退本地地址）
+      var apiBase = BASE;
+      try {
+        if (typeof currentRelayApiUrl === 'function') {
+          var pub = currentRelayApiUrl();
+          if (pub) apiBase = pub;
+        }
+      } catch (e) { /* 回退本地地址 */ }
+      var note = (apiBase !== BASE) ? '\\n# ↑ 经 oneNat 公网中继访问（在线时自动启用；本地地址 ' + BASE + '）' : '';
       document.getElementById('curlBox').textContent =
-        'curl -H "Authorization: Bearer <key>" ' + BASE + '/system/status\\n\\n' +
+        'curl -H "Authorization: Bearer <key>" ' + apiBase + '/system/status\\n\\n' +
         '# 或者使用 X-API-Key 头：\\n' +
-        'curl -H "X-API-Key: <key>" ' + BASE + '/system/status';
+        'curl -H "X-API-Key: <key>" ' + apiBase + '/system/status' + note;
     }
     function copyCurl() {
       writeClipboard(document.getElementById('curlBox').textContent)
@@ -1125,6 +1164,8 @@ export function generateApiKeysHtml(prefix, adminTokenPath = '', embed = false, 
 
     boot();
   </script>
+
+  ${relayTabHtml}
 </body>
 </html>`
 }

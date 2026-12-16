@@ -1,6 +1,8 @@
 // routes/keys.mjs — API Key 管理（设置页 + 管理接口，对齐 dsh api-keys.ts）
 // 管理面鉴权：回环免令牌直接管理；跨源拒绝；adminRemoteAccess 放开的远程请求仍需
 // X-Admin-Token/Bearer 管理令牌（令牌只对非回环生效），并保留失败限流。
+import { readFileSync, writeFileSync, existsSync } from 'node:fs'
+import path from 'node:path'
 import { sendJson } from '../http.mjs'
 import { FailureRateLimiter, validateKeyInput } from '../keys-store.mjs'
 import { generateApiKeysHtml } from './keys-page.mjs'
@@ -73,24 +75,45 @@ async function rejectAdmin(req, res, store, opts) {
   return false
 }
 
-export function registerApiKeyRoutes(router, cfg, store) {
-  const guardOpts = { adminRemoteAccess: cfg.adminRemoteAccess === true }
+/**
+ * 全插件唯一的管理面守卫工厂：keys 页面 / model-config / onenat 等管理面必须共用
+ * 同一个 rejectAdmin（契约第 1 节）。createApp 构造一次后注入各路由注册器。
+ */
+export function createAdminGuard(cfg, store) {
+  const opts = { adminRemoteAccess: cfg.adminRemoteAccess === true }
+  return (req, res) => rejectAdmin(req, res, store, opts)
+}
 
-  // 设置页（公开，页面本身不含密钥）
-  router.get('/settings/api-keys', (_req, res, _p, query) => {
+export function registerApiKeyRoutes(router, cfg, store, adminGuard, relay) {
+  const rejectAdminFor = adminGuard || createAdminGuard(cfg, store)
+
+  // 设置页（公开，页面本身不含密钥）：双标签 = 基础服务 + 公网中继 · oneNat；
+  // 中继已绑定在线时服务端预填公网 API 地址（页面脚本随后自行轮询刷新）
+  router.get('/settings/api-keys', async (_req, res, _p, query) => {
     noStore(res)
+    let publicApiUrl = ''
+    try {
+      const st = await relay?.status?.()
+      if (st?.publicApiUrl) publicApiUrl = st.publicApiUrl
+    } catch { /* 尽力而为 */ }
     res.statusCode = 200
     res.setHeader('Content-Type', 'text/html; charset=utf-8')
-    res.end(generateApiKeysHtml(cfg.pathPrefix || '/api/v1', store.adminTokenPath, query.embed === '1', cfg.serviceVersion))
+    res.end(generateApiKeysHtml(cfg.pathPrefix || '/api/v1', store.adminTokenPath, query.embed === '1', cfg.serviceVersion, {
+      defaultServerUrl: cfg.defaultOnenatUrl,
+      hostLabel: 'claude-code-web-service',
+      cliName: 'claude-code-onenat',
+      publicApiUrl,
+    }))
   }, { auth: 'public' })
 
   // ---------- API 服务状态（对齐 dsh-web-service v0.5.0 service-settings）----------
-  // zcode-web-service 本体就是常驻独立服务（launchd 托管），没有「主端口 + 独立端口」之分：
-  // state 恒 running，端口即 cfg.port；start/stop 属进程托管操作，API 层拒绝并给出 launchctl 指引。
+  // claude-code-web-service 本体就是常驻独立服务（launchd 托管），没有「主端口 + 独立端口」之分：
+  // state 恒 running，端口即 cfg.port（当前实际监听端口；PUT /api-keys/port 改端口在重启前不变）；
+  // start/stop 属进程托管操作，API 层拒绝并给出 launchctl 指引。
   function serviceState() {
     const bindIp = cfg.bind === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1'
     const prefix = cfg.pathPrefix || '/api/v1'
-    const port = Number(cfg.port) || 3081
+    const port = Number(cfg.port) || 3082
     const urls = [`http://127.0.0.1:${port}${prefix}`]
     if (bindIp === '0.0.0.0') {
       for (const ip of collectLanIpv4()) {
@@ -120,7 +143,7 @@ export function registerApiKeyRoutes(router, cfg, store) {
       s.listen(port, bindIp === '0.0.0.0' ? undefined : bindIp, () => done(true))
     })
     return (async () => {
-      const start = (Number(cfg.port) || 3081) + 1
+      const start = (Number(cfg.port) || 3082) + 1
       for (let i = 0; i < 100; i++) {
         if (await probe(start + i)) return start + i
       }
@@ -137,45 +160,117 @@ export function registerApiKeyRoutes(router, cfg, store) {
   }
 
   router.get('/api-keys/service', async (req, res) => {
-    if (await rejectAdmin(req, res, store, guardOpts)) return
+    if (await rejectAdminFor(req, res)) return
     sendJson(res, 200, { ok: true, data: serviceState() })
   }, { auth: 'admin' })
 
   router.get('/api-keys/service/free-port', async (req, res) => {
-    if (await rejectAdmin(req, res, store, guardOpts)) return
+    if (await rejectAdminFor(req, res)) return
     const port = await suggestPort(serviceState().bindIp)
     sendJson(res, 200, { ok: true, data: { port, bindIp: serviceState().bindIp } })
   }, { auth: 'admin' })
 
   // 兼容 dsh 旧端点：GET /api-keys/port = /api-keys/service
   router.get('/api-keys/port', async (req, res) => {
-    if (await rejectAdmin(req, res, store, guardOpts)) return
+    if (await rejectAdminFor(req, res)) return
     sendJson(res, 200, { ok: true, data: serviceState() })
   }, { auth: 'admin' })
 
   // 启停是 launchd 的职责（plist KeepAlive 托管）：API 内无法「停止后仍可达」，
   // 拒绝并给出等价的 launchctl 命令。
   router.post('/api-keys/service/start', async (req, res) => {
-    if (await rejectAdmin(req, res, store, guardOpts)) return
+    if (await rejectAdminFor(req, res)) return
     sendJson(res, 501, {
       ok: false,
-      error: '服务由 launchd 托管且已在运行（能收到本请求即说明监听正常）。重启请执行 launchctl kickstart -k gui/$(id -u)/com.zcode.webservice；改端口请编辑 config.json 后重启。',
+      error: '服务由 launchd 托管且已在运行（能收到本请求即说明监听正常）。重启请执行 launchctl kickstart -k gui/$(id -u)/com.claude-code.webservice；改端口请编辑 config.json 后重启。',
       code: 'SERVICE_PROCESS_MANAGED',
     })
   }, { auth: 'admin' })
 
+  // 修改监听端口（对齐 dsh PUT /api-keys/port）：本插件是单进程固定端口服务（launchd 托管），
+  // 语义为「校验端口 → 写入 <dataDir>/config.json 的 port/bind → 下次重启生效」。
+  // 只写盘、不改内存 cfg：响应与 /system/status、/api-keys/service 在重启前如实回报当前仍在
+  // 监听的旧端口（兄弟插件同口径），新值以 requiresRestart:true + message 说明。
+  // fixedPort=0 在 dsh 是「停止独立服务」；本宿主无法经接口停止（launchd 托管常驻），
+  // 与 dsh「不支持动态启停的环境」同一形状：501 NOT_SUPPORTED（三兄弟统一口径）。
+  router.put('/api-keys/port', async (req, res, _p, _q, body) => {
+    if (await rejectAdminFor(req, res)) return
+    const patch = body && typeof body === 'object' ? body : {}
+    const hasPort = patch.fixedPort !== undefined && patch.fixedPort !== null
+    const hasBindIp = patch.bindIp !== undefined && patch.bindIp !== null
+    if (!hasPort && !hasBindIp) {
+      sendJson(res, 400, {
+        ok: false,
+        error: '请求体需提供 fixedPort（1024-65535 的整数，或 0 停止服务）和/或 bindIp（127.0.0.1 或 0.0.0.0）',
+        code: 'BAD_REQUEST',
+      })
+      return
+    }
+    const bindIp = hasBindIp && typeof patch.bindIp === 'string' ? patch.bindIp.trim() : undefined
+    if (hasBindIp && bindIp !== '127.0.0.1' && bindIp !== '0.0.0.0') {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'bindIp 仅支持 127.0.0.1（仅本机可达）或 0.0.0.0（局域网可达）',
+        code: 'BAD_REQUEST',
+      })
+      return
+    }
+    if (hasPort && !(typeof patch.fixedPort === 'number' && Number.isInteger(patch.fixedPort) && (patch.fixedPort === 0 || (patch.fixedPort >= 1024 && patch.fixedPort <= 65535)))) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'fixedPort 必须是 1024-65535 的整数，或 0（停止服务）',
+        code: 'BAD_REQUEST',
+      })
+      return
+    }
+    if (hasPort && patch.fixedPort === 0) {
+      // 三兄弟统一：CLI 型插件由 launchd/systemd 托管常驻，无法经接口「停止后仍可达」，
+      // 采用 dsh 对「不支持动态启停的环境」的同一形状（501 NOT_SUPPORTED）。
+      sendJson(res, 501, {
+        ok: false,
+        error: '当前运行环境不支持动态启停监听端口（本服务由 launchd/systemd 托管常驻，不支持通过接口停止；如需停用请停止托管服务）',
+        code: 'NOT_SUPPORTED',
+      })
+      return
+    }
+    try {
+      const configPath = path.join(cfg.dataDir, 'config.json')
+      const fileCfg = existsSync(configPath) ? JSON.parse(readFileSync(configPath, 'utf-8')) : {}
+      const messages = []
+      if (hasPort) {
+        fileCfg.port = patch.fixedPort
+        messages.push(`监听端口已改为 ${patch.fixedPort}（写入 ${configPath}）`)
+      }
+      if (hasBindIp) {
+        fileCfg.bind = bindIp
+        messages.push(bindIp === '0.0.0.0' ? '监听范围已改为 0.0.0.0（局域网可达）' : '监听范围已改为 127.0.0.1（仅本机可达）')
+      }
+      writeFileSync(configPath, JSON.stringify(fileCfg, null, 2))
+      sendJson(res, 200, {
+        ok: true,
+        data: {
+          ...serviceState(),
+          message: `${messages.join('；')}。本服务由 launchd 托管为单进程固定端口服务，新端口/监听范围在下次重启后生效（launchctl kickstart -k gui/$(id -u)/com.claude-code.webservice）。`,
+          requiresRestart: true,
+        },
+      })
+    } catch (err) {
+      sendJson(res, 500, { ok: false, error: `写入配置失败，端口未修改：${err.message}`, code: 'SERVICE_START_FAILED' })
+    }
+  }, { auth: 'admin' })
+
   router.post('/api-keys/service/stop', async (req, res) => {
-    if (await rejectAdmin(req, res, store, guardOpts)) return
+    if (await rejectAdminFor(req, res)) return
     sendJson(res, 501, {
       ok: false,
-      error: '服务由 launchd 托管（KeepAlive），停止请执行 launchctl bootout gui/$(id -u)/com.zcode.webservice；直接杀进程会被自动拉起。',
+      error: '服务由 launchd 托管（KeepAlive），停止请执行 launchctl bootout gui/$(id -u)/com.claude-code.webservice；直接杀进程会被自动拉起。',
       code: 'SERVICE_PROCESS_MANAGED',
     })
   }, { auth: 'admin' })
 
   // 列表
   router.get('/api-keys', async (req, res, _p, query) => {
-    if (await rejectAdmin(req, res, store, guardOpts)) return
+    if (await rejectAdminFor(req, res)) return
     store.ensureReady()
     const includeRevoked = query.includeRevoked !== 'false'
     sendJson(res, 200, {
@@ -193,7 +288,7 @@ export function registerApiKeyRoutes(router, cfg, store) {
 
   // 新建
   router.post('/api-keys', async (req, res, _p, _q, body) => {
-    if (await rejectAdmin(req, res, store, guardOpts)) return
+    if (await rejectAdminFor(req, res)) return
     const bad = validateKeyInput(body)
     if (bad) return sendJson(res, 400, { ok: false, error: bad, code: 'BAD_REQUEST' })
     try {
@@ -222,7 +317,7 @@ export function registerApiKeyRoutes(router, cfg, store) {
 
   // 改名/过期
   router.patch('/api-keys/:id', async (req, res, p, _q, body) => {
-    if (await rejectAdmin(req, res, store, guardOpts)) return
+    if (await rejectAdminFor(req, res)) return
     const bad = validateKeyInput(body)
     if (bad) return sendJson(res, 400, { ok: false, error: bad, code: 'BAD_REQUEST' })
     try {
@@ -241,7 +336,7 @@ export function registerApiKeyRoutes(router, cfg, store) {
 
   // 轮换
   router.post('/api-keys/:id/rotate', async (req, res, p) => {
-    if (await rejectAdmin(req, res, store, guardOpts)) return
+    if (await rejectAdminFor(req, res)) return
     try {
       const rotated = await store.rotate(p.id)
       if (!rotated) return sendJson(res, 404, { ok: false, error: 'Key 不存在，或该 Key 来自插件配置、不支持轮换', code: 'KEY_NOT_FOUND' })
@@ -253,7 +348,7 @@ export function registerApiKeyRoutes(router, cfg, store) {
 
   // 复制（取回明文）
   router.post('/api-keys/:id/reveal', async (req, res, p) => {
-    if (await rejectAdmin(req, res, store, guardOpts)) return
+    if (await rejectAdminFor(req, res)) return
     let result
     try {
       result = await store.reveal(p.id)
@@ -266,7 +361,7 @@ export function registerApiKeyRoutes(router, cfg, store) {
 
   // 吊销
   router.post('/api-keys/:id/revoke', async (req, res, p) => {
-    if (await rejectAdmin(req, res, store, guardOpts)) return
+    if (await rejectAdminFor(req, res)) return
     try {
       const revoked = await store.revoke(p.id)
       if (!revoked) return sendJson(res, 404, { ok: false, error: 'Key 不存在，或该 Key 来自插件配置、不支持吊销', code: 'KEY_NOT_FOUND' })
@@ -281,7 +376,7 @@ export function registerApiKeyRoutes(router, cfg, store) {
 
   // 删除（仅限已吊销）
   router.delete('/api-keys/:id', async (req, res, p) => {
-    if (await rejectAdmin(req, res, store, guardOpts)) return
+    if (await rejectAdminFor(req, res)) return
     try {
       const removed = await store.remove(p.id)
       if (!removed) return sendJson(res, 404, { ok: false, error: 'Key 不存在，或该 Key 不是「已吊销」状态（仅已吊销的 Key 可删除）', code: 'KEY_NOT_FOUND' })
@@ -293,7 +388,7 @@ export function registerApiKeyRoutes(router, cfg, store) {
 
   // 鉴权状态
   router.get('/api-keys/auth', async (req, res) => {
-    if (await rejectAdmin(req, res, store, guardOpts)) return
+    if (await rejectAdminFor(req, res)) return
     store.ensureReady()
     sendJson(res, 200, {
       ok: true,
@@ -302,7 +397,7 @@ export function registerApiKeyRoutes(router, cfg, store) {
         authEnforcedByConfig: store.legacyEnforced,
         activeKeyCount: store.countActive(),
         legacyKeyPresent: store.legacyEnforced,
-        adminRemoteAccess: guardOpts.adminRemoteAccess === true,
+        adminRemoteAccess: cfg.adminRemoteAccess === true,
         storeDegraded: store.degraded,
         storeDegradedReason: store.degradedReason || undefined,
       },
@@ -311,7 +406,7 @@ export function registerApiKeyRoutes(router, cfg, store) {
 
   // 鉴权开关
   router.put('/api-keys/auth', async (req, res, _p, _q, body) => {
-    if (await rejectAdmin(req, res, store, guardOpts)) return
+    if (await rejectAdminFor(req, res)) return
     const patch = body && typeof body === 'object' ? body : {}
     if (typeof patch.enabled !== 'boolean') {
       return sendJson(res, 400, { ok: false, error: 'Invalid body: enabled 必须是 boolean', code: 'BAD_REQUEST' })

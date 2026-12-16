@@ -27,14 +27,16 @@
 |---|---|
 | system | `GET /system/status` · `GET /system/updates` · `GET /ping`（IP/MAC 指纹）· `GET /healthz` · `GET /plugins`（family=claude-code） |
 | workspaces | `GET/POST /workspaces` · `GET/PUT/DELETE /workspaces/:id` · `GET /workspaces/:id/sessions`（从会话派生 + 标题覆写登记） |
-| sessions | `GET/POST /sessions` · `GET/PUT/DELETE /sessions/:id` · `GET /sessions/:id/history` · `GET /sessions/:id/stats` · `GET /sessions/:id/todos` · `GET /sessions/:id/skills` · `GET/PUT /sessions/:id/permission` · `GET/PUT /sessions/:id/plan` · `GET/POST/PUT /sessions/:id/goal`（恒 null/400，见语义差异）· `POST /sessions/:id/compact` · `POST /sessions/:id/cancel` · `GET/PUT/DELETE /sessions/:id/app-registration`（恒 501） |
+| sessions | `GET/POST /sessions` · `GET/PUT/DELETE /sessions/:id` · `GET/PUT /sessions/:id/system-prompt` · `GET /sessions/:id/history` · `GET /sessions/:id/stats` · `GET /sessions/:id/todos` · `GET /sessions/:id/skills` · `GET/PUT /sessions/:id/permission` · `GET/PUT /sessions/:id/plan` · `GET/POST/PUT /sessions/:id/goal`（写面 501 降级，见语义差异）· `POST /sessions/:id/compact` · `POST /sessions/:id/cancel` · `GET/PUT/DELETE /sessions/:id/app-registration`（恒 501） |
+| model-config | `GET /model-config/inspect`（只读巡检）· `GET /model-config/native/inspect` · `POST /model-config/{preview,apply,rollback}`（恒 501）· `GET /model-config/node/inspect` · `POST /model-config/node/{preview,apply,rollback}`（恒 503） |
+| onenat | `GET /onenat-relay` · `POST /onenat-relay/device/{start,cancel}` · `POST /onenat-relay/{start,stop,unbind}` · `GET /onenat-relay/client/{update,logs}` · `POST /onenat-relay/client/{install,upgrade}` · `GET /onenat-relay/local-token`（公网中继，见 oneNat 节） |
 | streaming | `POST /sessions/:id/prompt`（同步）· `POST /sessions/:id/prompt-stream`（SSE：connected/delta/reasoning/tool_call/tool_result/usage/turn_end/done）· `GET /sessions/:id/events`（SSE 广播；`?afterSeq=` 续传、`?live=false` JSON）· `POST /chat/completions`（OpenAI 兼容） |
-| models | `GET /models` · `GET/PUT /models/default` · `GET /providers` · `GET /presets`（恒空）· `GET /settings` · `PATCH /settings/:namespace` |
+| models | `GET /models`（含 `teamModeSupported:false`）· `GET/PUT /models/default` · `GET /providers` · `GET /presets`（恒空）· `GET /settings` · `PATCH /settings/:namespace` |
 | fs | `GET /fs/list` · `GET /fs/download` · `POST /fs/mkdir` · `DELETE /fs/remove` · `POST /fs/upload`（multipart 或原始流） |
 | files | `GET/POST /sessions/:id/files` · `GET /sessions/:id/files/download` · `POST /sessions/:id/files/resumable` + `GET/PUT/DELETE .../resumable/:uploadId` + `POST .../complete`（分片断点续传） |
 | skills | `GET/POST /skills` · `GET /skills/:name` · `GET /skills/:name/body` · `GET /skills/:name/archive`（.tgz）· `PUT/DELETE /skills/:name`（root=user=~/.claude/skills / agents / project / custom） |
 | questions | `GET /sessions/:id/questions` · `POST /sessions/:id/answers`（权限授权 + AskUserQuestion 答复桥）· `GET /questions`（全局视角） |
-| keys | `GET /settings/api-keys`（管理页）· `GET/POST /api-keys` · `PATCH/DELETE /api-keys/:id` · `POST /api-keys/:id/{rotate,reveal,revoke}` · `GET/PUT /api-keys/auth` · `GET /api-keys/service` + `/free-port` + `/port` · `POST /api-keys/service/{start,stop}`（恒 501，launchd 托管） |
+| keys | `GET /settings/api-keys`（管理页）· `GET/POST /api-keys` · `PATCH/DELETE /api-keys/:id` · `POST /api-keys/:id/{rotate,reveal,revoke}` · `GET/PUT /api-keys/auth` · `GET /api-keys/service` + `/free-port` · `GET/PUT /api-keys/port`（PUT 改端口写 config，重启生效）· `POST /api-keys/service/{start,stop}`（恒 501，launchd 托管） |
 | docs | `GET /docs` · `GET /docs/reference`（Swagger UI）· `GET /openapi.json` |
 
 ## 与 zcode-web-service 的语义差异（同一形状，不同底座）
@@ -43,7 +45,8 @@
 - **权限模式**：`default` / `acceptEdits` / `plan` / `bypassPermissions`。dsh 预设别名映射：`danger-full-access/full/yolo→bypassPermissions`、`workspace-write/build/edit/auto→acceptEdits`、`read-only/plan→plan`、`ask/guarded→default`。注意：CLI 限制 **bypassPermissions 只能在进程启动时授予**，对活会话 PUT 会返回 `appliedLive:false` + `note`，下次 resume 生效；`acceptEdits/plan` 可即时切换（control request）。
 - **标题**：Claude Code 支持真重命名——`PUT /sessions/:id {title}` 走会话内 `/rename`，`POST /sessions {title}` 映射 `--name`。
 - **模型**：`GET /models` 返回别名目录（opus/sonnet/haiku/opusplan）+ 活会话实测模型；`PUT /models/default` 写 `config.defaultModel`（zcode 返回 501，这里真正可改）；会话级 `PUT /sessions/:id {model}` 即时切换（control request），存量会话下次 resume 以 `--model` 拉起。
-- **goal**：Claude Code 无 ZCode 目标运行时——`GET /sessions/:id/goal` 恒 `{goal:null}`，POST/PUT 动作返回 400 `GOAL_UNSUPPORTED`（可用 prompt 下发目标文本替代）。
+- **goal**：Claude Code 无目标运行时——`GET /sessions/:id/goal` 恒 `{goal:null}`，POST/PUT 动作按 dsh「宿主无 goals 服务」降级为 501 `SERVICE_UNAVAILABLE`（可用 prompt 下发目标文本替代）。
+- **teamMode**：Claude Code 的 agent teams 为实验特性且无稳定的会话级 CLI 开关 → `GET /models` 的 `teamModeSupported` 恒 false，`PUT /sessions/:id {teamMode}` 恒 `{supported:false, applied:false, reason:'host-not-supported'}`。
 - **app-registration**：ZCode APP 任务索引为 ZCode 专有，恒 501 `DISABLED`。
 - **plan 模式**：映射 Claude 权限模式 `plan`，转换立即生效（`pending` 恒 false）；退出恢复基础模式。
 - **compact**：发会话内 `/compact` 斜杠命令，异步受理（`state: accepted`）。
@@ -51,6 +54,45 @@
 - **统计**：来自 Claude `result` 事件的真账本——`durationMs/ttftMs/numTurns/costUsd`（真实美元成本）与 `usage`（`inputTokens` 已含缓存读/写，同 zcode 账本口径），`/stats` 附加 `costUsd`。
 - **todos**：从事件流折叠 `TodoWrite/TaskCreate/TaskUpdate` 工具调用（尽力而为）。
 - **历史**：内存 ring 为主；服务重启后 ring 为空时从 `~/.claude/projects/.../<id>.jsonl` transcript 折叠兜底。
+
+## 接口对齐 dsh-web-service 0.10.4
+
+本包接口由 [`agent-web-service`](https://github.com/toddpan/agent-web-service) 的 `web-service-contract` 一致性套件保证（**后续开发在合并项目 `toddpan/agent-web-service` 进行**）：给 dsh-web-service 写的客户端换 baseUrl 即可用。契约明细见 `agent-web-service/docs/INTERFACE-CONTRACT.md`。0.3.0 对齐要点：
+
+- **会话级 systemPrompt**（原生生效）：`POST /sessions {systemPrompt}` / `PUT /sessions/:id/system-prompt`（`appendSystemPrompt` 等价别名；空串=清空；超长 400 `SYSTEM_PROMPT_TOO_LONG`，默认上限 65536）。实现为每会话 spawn 时带 `--append-system-prompt-file <dataDir>/system-prompts/<id>.txt`（0600 权限，提示词不进 argv）；`PUT` 改提示时若进程空闲即回收、下一次 prompt 以新提示 `--resume` 复活；**回合进行中**则如实回 `applied:false` + reason，下一回合不生效、待进程回收后生效。响应回 `systemPrompt:{supported, applied, hasSystemPrompt, systemPromptLength}` 元数据，全文经 `GET /sessions/:id/system-prompt` 读回。`DELETE /sessions/:id` 连带清理。
+- **`/model-config/*`**：`GET /model-config/inspect` 只读巡检宿主模型目录（provider 恒 `anthropic`，`nodeDefault` 跟随 `config.defaultModel`）；native/node 面为文档化降级（501/503）。管理面与 `/api-keys*` 共用同一个 `rejectAdmin`（回环免令牌）。
+- **`PUT /api-keys/port`**：`{fixedPort, bindIp?}` 校验（1024-65535 或 0）后写 `config.json`，响应 `requiresRestart:true`——本服务由 launchd 托管为单进程固定端口服务，`fixedPort:0` 等价恢复默认端口 3082（dsh 的「停止服务」语义在本宿主不可达）。
+- **`/system/status`**：补齐 dsh 同名字段 `workspacesCount` / `providers`，并新增 `capabilities` 家族扩展位（`sessionSystemPrompt` / `teamMode` / `onenatRelay` / `modelConfig`）。
+- **questions**：`data.source` 恒 `'rest-bridge'`；`data.answered` 为答复条数（number）。
+- **oneNat 公网中继**：`/onenat-relay/*` 全部 11 条管理面路由接线（共享模块 `server/onenat-relay/`，`appType` 与 dsh 同属 API 协议族）；`GET /settings/api-keys` 双标签（基础服务 / 公网中继 · oneNat），已绑定在线时基础页直显完整公网 API 地址 + 一键复制，curl 示例自动切换公网地址；终端授权 CLI 见下节。
+
+契约测试怎么跑（离线、随机端口、临时数据目录，不触真实 Claude CLI / oneNat）：
+
+```bash
+npm run test:contract          # node test/contract/run.mjs --target .（113 项检查）
+npm test                       # node --test（契约套件 + test/unit/ 单测）
+```
+
+## oneNat 公网中继
+
+把本服务的本地 API 通过 [oneNat](https://github.com/toddpan/onenat) 暴露成专属公网 HTTPS 地址（`https://<节点>.natpass.yikaihui.com/api/v1`）——无需公网 IP、端口映射或自建 TLS。实现为家族共享模块 `server/onenat-relay/`（零依赖 ESM，字节相同 vendoring），与 dsh-web-service 同一设备授权流（`gh auth login` 式 device code）、受管客户端进程与托管 API Key（自动创建「oneNat Relay（自动托管）」Key 并开启鉴权；设备令牌以 AES-256-GCM 静态加密落盘）。
+
+两种用法：
+
+1. **设置页**：打开 `/api/v1/settings/api-keys` → 「公网中继 · oneNat」标签 → 填 oneNat 服务地址（缺省 `https://natpass.yikaihui.com`）→「开始绑定」→ 浏览器打开 oneNat 控制台确认设备码 → 隧道自动建立。已绑定在线时「基础服务」页直显完整公网 API 地址（一键复制），curl 示例自动改用公网地址。
+2. **终端 CLI**（无桌面浏览器的服务器）：
+
+```bash
+claude-code-onenat login     # 交互式设备码授权（--server/--name/--port/--json）
+claude-code-onenat status    # 绑定/隧道状态
+claude-code-onenat logout    # 解绑（吊销设备令牌与托管 Key）
+claude-code-onenat logs      # 客户端日志
+```
+
+- 数据目录与主服务一致（`~/.claude/claude-code-web-service/`，`onenat-relay/relay.json`、`onenat-relay/managed-key.json`）；`--data-dir` / `CCWS_DATA_DIR` 可覆盖。服务未运行时 `login` 走离线预绑定，服务启动后自动恢复上线。
+- 管理 REST 面：`GET /onenat-relay`、`POST /onenat-relay/device/start|device/cancel|start|stop|unbind`、`GET /onenat-relay/client/update|logs`、`POST /onenat-relay/client/install|upgrade`、`GET /onenat-relay/local-token`（仅本机回环同源可取的页面临时令牌）。
+- 配置项：`defaultOnenatUrl`（缺省 `https://natpass.yikaihui.com`）、`onenatAppType`（缺省 `dsh-web-service`，oneNat 服务端 app_type 白名单里的「API 协议族」——三个兄弟插件与之同接口，同属该协议族）。
+- 解绑/登出会吊销设备令牌与本机自动托管的 Relay 访问密钥；数据面 API Key 不受影响。
 
 ## 安装
 
@@ -133,6 +175,9 @@ curl -X POST "$BASE/sessions/$SID/files?filename=a.txt" -H "X-API-Key: $KEY" --d
 | `maxSessions` | 32 | 并发会话进程上限 |
 | `streamPartial` | true | token 级流式 |
 | `customSkillDirs` | [] | root=custom 技能目录 |
+| `maxSystemPromptLength` | 65536 | 会话级追加 systemPrompt 长度上限（字符） |
+| `defaultOnenatUrl` | https://natpass.yikaihui.com | oneNat 公网中继缺省服务地址 |
+| `onenatAppType` | dsh-web-service | oneNat 服务端 app_type 白名单的 API 协议族（三兄弟同属一族） |
 | `workspaces` | [] | 显式声明工作区 `[{path,title?}]` |
 
 ## launchd 兼容性说明（重要）

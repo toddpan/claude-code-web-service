@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url'
 import { sendJson } from '../http.mjs'
 import { collectMachineIdentity, collectLanIpv4 } from '../netinfo.mjs'
 import { buildOpenApiSpec } from './openapi-spec.mjs'
+import { deriveWorkspaces } from './workspaces.mjs'
+import { modelCatalogSnapshot } from './models.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const vendorDir = path.resolve(__dirname, '..', '..', 'vendor', 'swagger-ui')
@@ -37,6 +39,12 @@ export function registerSystemRoutes(router, cfg, ctx, keyStore) {
   // 系统状态（data 鉴权，对齐 dsh）
   router.get('/system/status', async (_req, res) => {
     keyStore.ensureReady()
+    // dsh 同名字段（契约 3.6）：workspacesCount = 派生工作区数；providers = 模型目录里的 provider id
+    const [workspaces, catalog] = await Promise.all([
+      deriveWorkspaces(ctx.engine, ctx.dataDir, cfg).catch(() => []),
+      Promise.resolve(modelCatalogSnapshot(ctx.engine, cfg, ctx)).catch(() => ({ models: [] })),
+    ])
+    const providers = [...new Set((catalog.models || []).map(m => m.provider))]
     sendJson(res, 200, {
       ok: true,
       data: {
@@ -50,8 +58,8 @@ export function registerSystemRoutes(router, cfg, ctx, keyStore) {
         standaloneBindIp: cfg.bind === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1',
         serviceUrls,
         prefix: ctx.prefix,
-        workspacesCount: undefined,
-        providers: undefined,
+        workspacesCount: workspaces.length,
+        providers,
         claudeVersion: ctx.cliVersion,
         engineVersion: ctx.cliVersion,
         engineRunning: true,
@@ -65,6 +73,17 @@ export function registerSystemRoutes(router, cfg, ctx, keyStore) {
         uptime: process.uptime(),
         uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
         sseClients: ctx.sseClients?.size ?? 0,
+        // 家族扩展位（契约 3.6）：能力矩阵一览
+        // - sessionSystemPrompt：宿主原生注入（--append-system-prompt-file）随引擎能力位
+        // - teamMode：Claude Code agent teams 为实验特性且无稳定会话级开关 → 恒 false
+        // - onenatRelay：中继模块随包分发（server/onenat-relay/）、接线缝就绪（正式接线待共享模块收尾标记）
+        // - modelConfig：只读巡检开放；native/node 面为共享模块降级形状
+        capabilities: {
+          sessionSystemPrompt: Boolean(ctx.systemPrompt?.store?.isSupported),
+          teamMode: false,
+          onenatRelay: true,
+          modelConfig: { inspect: true, native: false, node: false },
+        },
       },
     })
   })

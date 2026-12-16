@@ -114,6 +114,10 @@ export function registerSessionRoutes(router, engine, cfg, ctx) {
           effectiveMode: engine.effectiveMode(p.id),
           eventCount: engine.ring.get(p.id)?.events.length,
           cwd: s.workspace?.workspacePath,
+          // teamMode（契约 3.2）：Claude Code agent teams 为实验特性且无稳定的会话级开关 → 恒不支持
+          teamMode: { supported: false },
+          // systemPrompt 元数据（契约 3.1，只回长度/标记，不回全文）
+          systemPrompt: await ctx.systemPrompt.status(p.id),
         },
       })
     } catch (err) {
@@ -123,6 +127,11 @@ export function registerSessionRoutes(router, engine, cfg, ctx) {
 
   // 3. 创建会话
   router.post('/sessions', async (_req, res, _p, _q, body) => {
+    // systemPrompt 入参校验先行（契约 3.1：无效输入 400，不产生孤儿会话）
+    const spParsed = ctx.systemPrompt.parseCreateInput(body)
+    if ('error' in spParsed) {
+      return sendJson(res, 400, { ok: false, error: spParsed.error, code: spParsed.code })
+    }
     try {
       // 缺省目录兜底：defaultWorkspace → 用户主目录（对齐 zcode-web-service）
       const cwd = body?.cwd || body?.workspacePath || body?.workspaceId || cfg.defaultWorkspace || os.homedir()
@@ -138,8 +147,11 @@ export function registerSessionRoutes(router, engine, cfg, ctx) {
         thoughtLevel: body?.reasoningEffort,
         title: body?.title,
         sessionId: body?.sessionId,
+        // 首个 spawn 直接携带追加提示（applyOnCreate 里引擎发现已同文本注入则免重启）
+        systemPrompt: spParsed.provided ? spParsed.text : undefined,
       })
       const s = result.session
+      const { systemPrompt, systemPromptApplied } = await ctx.systemPrompt.applyOnCreate(s.sessionId, spParsed)
       sendJson(res, 201, {
         ok: true,
         data: {
@@ -149,6 +161,10 @@ export function registerSessionRoutes(router, engine, cfg, ctx) {
           workspaceId: s.workspace?.workspacePath,
           mode: s.mode,
           requestedMode: result.requestedMode,
+          // teamMode（契约 3.2）：仅在入参提供时出现
+          ...(body?.teamMode !== undefined ? { teamMode: { supported: false } } : {}),
+          systemPrompt,
+          systemPromptApplied,
         },
       })
     } catch (err) {
@@ -192,16 +208,21 @@ export function registerSessionRoutes(router, engine, cfg, ctx) {
           updates.preset = { id: raw || undefined, applied: false, reason: 'unknown-preset' }
         }
       }
+      // teamMode（契约 3.2）：宿主不支持时恒 { supported:false, applied:false, reason:'host-not-supported' }
+      if (body.teamMode !== undefined) {
+        updates.teamMode = { supported: false, applied: false, reason: 'host-not-supported' }
+      }
       sendJson(res, 200, { ok: true, data: { sessionId: p.id, ...updates } })
     } catch (err) {
       sendJson(res, err.code === 'NOT_FOUND' ? 404 : 500, { ok: false, error: err.message })
     }
   })
 
-  // 5. 删除/关闭会话
+  // 5. 删除/关闭会话（连带清理会话级 systemPrompt：幂等、尽力而为）
   router.delete('/sessions/:id', async (_req, res, p) => {
     try {
       await engine.closeSession(p.id)
+      await ctx.systemPrompt.purge(p.id)
       sendJson(res, 200, { ok: true, data: { deleted: true, sessionId: p.id } })
     } catch (e) {
       sendJson(res, 500, { ok: false, error: e.message })
@@ -359,8 +380,9 @@ export function registerSessionRoutes(router, engine, cfg, ctx) {
     }
   })
 
-  // 6c. 会话协作（目标 / 计划模式 / 压缩）——形状对齐 zcode-web-service；
-  //     Claude Code 无目标运行时（goal 恒 null / 动作 400），plan 映射权限模式，compact 走 /compact
+  // 6c. 会话协作（目标 / 计划模式 / 压缩）——形状对齐 dsh/zcode-web-service；
+  //     Claude Code 无目标运行时：goal 写面按 dsh「宿主无 goals 服务」降级为
+  //     501 SERVICE_UNAVAILABLE（契约 degraded 规则不认可 400/404 降级），plan 映射权限模式，compact 走 /compact
 
   router.get('/sessions/:id/goal', async (_req, res, p) => {
     try {
@@ -374,10 +396,10 @@ export function registerSessionRoutes(router, engine, cfg, ctx) {
   router.post('/sessions/:id/goal', async (_req, res, _p, _q, body) => {
     const objective = typeof body?.objective === 'string' ? body.objective.trim() : ''
     if (!objective) return sendJson(res, 400, { ok: false, error: 'objective is required', code: 'INVALID_INPUT' })
-    return sendJson(res, 400, {
+    return sendJson(res, 501, {
       ok: false,
-      error: 'claude-code 无目标运行时（ZCode session/goal 专有）；可改用 POST /sessions/:id/prompt 下发目标文本',
-      code: 'GOAL_UNSUPPORTED',
+      error: 'goals service unavailable on this host',
+      code: 'SERVICE_UNAVAILABLE',
     })
   })
 
@@ -391,10 +413,10 @@ export function registerSessionRoutes(router, engine, cfg, ctx) {
         code: 'INVALID_INPUT',
       })
     }
-    return sendJson(res, 400, {
+    return sendJson(res, 501, {
       ok: false,
-      error: 'claude-code 无目标运行时（ZCode session/goal 专有），全部目标动作不可用',
-      code: 'GOAL_UNSUPPORTED',
+      error: 'goals service unavailable on this host',
+      code: 'SERVICE_UNAVAILABLE',
     })
   })
 

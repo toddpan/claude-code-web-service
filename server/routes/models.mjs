@@ -29,6 +29,35 @@ function currentModelId(engine, cfg, ctx) {
   return cfg.defaultModel || observedModel(engine, ctx) || 'sonnet'
 }
 
+/**
+ * 宿主模型目录投影（/model-config/inspect 的 inspect() 数据源，契约 3.4）：
+ * claude 宿主 provider 恒 anthropic；nodeDefault = 全局默认模型（cfg.defaultModel 优先）。
+ * @returns {{ nodeDefault: {provider, model, reasoningEffort?}, models: Array<{provider,id,name?,isDefault?}> }}
+ */
+export function modelCatalogSnapshot(engine, cfg, ctx) {
+  const cur = currentModelId(engine, cfg, ctx)
+  const models = KNOWN_MODELS.map(m => ({
+    provider: 'anthropic',
+    id: m.id,
+    name: m.name,
+    isDefault: cur === m.id || cur.startsWith(m.id),
+  }))
+  // 活会话上报的非别名模型补进目录（与 GET /models 一致）
+  const obs = observedModel(engine, ctx)
+  if (obs && !KNOWN_MODELS.some(m => m.id === obs)) {
+    models.push({ provider: 'anthropic', id: obs, name: obs, isDefault: cur === obs })
+  }
+  if (!models.some(m => m.isDefault)) {
+    // 实测/配置的默认模型不在别名目录时也放进目录，保证 isDefault 有落点
+    models.push({ provider: 'anthropic', id: cur, name: cur, isDefault: true })
+  }
+  const effort = engine.currentModel?.reasoningLevel || undefined
+  return {
+    nodeDefault: { provider: 'anthropic', model: cur, ...(effort ? { reasoningEffort: effort } : {}) },
+    models,
+  }
+}
+
 export function registerModelRoutes(router, engine, cfg, ctx) {
   // 1. 模型列表
   router.get('/models', async (_req, res) => {
@@ -57,6 +86,8 @@ export function registerModelRoutes(router, engine, cfg, ctx) {
         data: {
           defaultModel: { provider: 'anthropic', model: cur },
           models,
+          // teamMode（契约 3.2，dsh 0.8.0 字段）：Claude Code 无稳定会话级 agent teams 开关
+          teamModeSupported: false,
         },
       })
     } catch (err) {

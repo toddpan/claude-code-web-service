@@ -1,6 +1,8 @@
 // routes/questions.mjs — 提问/授权答复桥（路由与形状对齐 zcode/dsh user-questions）
 // Claude Code 通过 stdout control_request（can_use_tool 授权 / AskUserQuestion 问答）征询客户端；
 // 本桥把它们登记为挂起批次，由远程调用方经 REST 查询与答复。
+// 契约 3.3：批次全部由 REST 桥持有 → data.source 恒为 'rest-bridge'；
+// data.answered 为答复条数（number）。
 import { sendJson } from '../http.mjs'
 
 export function registerQuestionRoutes(router, engine) {
@@ -11,6 +13,7 @@ export function registerQuestionRoutes(router, engine) {
       ok: true,
       data: {
         sessionId: p.id,
+        source: 'rest-bridge',
         bridge: 'claude-control-v1',
         count: batches.length,
         batches,
@@ -21,7 +24,7 @@ export function registerQuestionRoutes(router, engine) {
   // 全局挂起批次（跨会话，控制台轮询用；dsh 无此路由，附加能力）
   router.get('/questions', async (_req, res) => {
     const batches = engine.listQuestions(null)
-    sendJson(res, 200, { ok: true, data: { count: batches.length, batches } })
+    sendJson(res, 200, { ok: true, data: { source: 'rest-bridge', count: batches.length, batches } })
   })
 
   // 提交答复
@@ -49,6 +52,8 @@ export function registerQuestionRoutes(router, engine) {
     if (!result.ok) {
       return sendJson(res, result.code === 'NOT_FOUND' ? 404 : 400, { ok: false, error: result.error, code: result.code })
     }
-    sendJson(res, 200, { ok: true, data: { sessionId: p.id, batchId: batch.batchId, answered: result.answered } })
+    // 契约 3.3：answered 为答复条数（answers 数组长度；action 形状按 1 条计）
+    const answeredCount = Array.isArray(result.answered?.answers) ? result.answered.answers.length : 1
+    sendJson(res, 200, { ok: true, data: { sessionId: p.id, batchId: batch.batchId, answered: answeredCount } })
   })
 }

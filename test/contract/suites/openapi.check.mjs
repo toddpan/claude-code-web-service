@@ -1,4 +1,4 @@
-// @web-service-contract v0.1.0 — 自 agent-web-service/packages/web-service-contract 快照（来源: suites/openapi.check.mjs）。
+// @web-service-contract v0.1.1 — 自 agent-web-service/packages/web-service-contract 快照（来源: suites/openapi.check.mjs）。
 // 请勿手改；重新生成请运行 agent-web-service/scripts/sync-contract.mjs <插件目录>。
 // suites/openapi.check.mjs — OpenAPI 声明集合（契约 3.5）
 //
@@ -6,9 +6,14 @@
 // （contract/openapi-dsh-0.10.4.json；dsh 的 paths['/model-node'] 是非标准 description 键，不要求复制），
 // 另须声明 POST /api-keys/{id}/reveal（契约 2 节 keys 注记）与 /onenat-relay/* 全部 11 条。
 // /fs/* 五端点的参数声明必须与 dsh 逐项一致（参照 dsh scripts/test-openapi-fs.mjs 的断言）。
+// 家族路由声明的响应码集合必须与 contract/openapi-responses.json 逐条相等（宿主专属差异除外）。
 import { readFileSync } from 'node:fs'
 
 const dshSpec = JSON.parse(readFileSync(new URL('../contract/openapi-dsh-0.10.4.json', import.meta.url), 'utf8'))
+const responsesTable = JSON.parse(readFileSync(new URL('../contract/openapi-responses.json', import.meta.url), 'utf8'))
+
+/** 路径参数归一：/sessions/{id} 与 /sessions/:id → /sessions/{} */
+const normPath = (p) => p.replace(/\{[^}]+\}/g, '{}').replace(/\/:[^/]+/g, '/{}')
 
 function opsOf(spec) {
   const ops = []
@@ -118,6 +123,29 @@ export const checks = [
         }
       }
       t.ok(problems.length === 0, `fs 声明与 dsh 不一致 ${problems.length} 处：\n  ${problems.join('\n  ')}`)
+    },
+  },
+  {
+    name: '家族路由声明的响应码集合与契约表逐条相等（宿主专属操作除外）',
+    run: async (h, t) => {
+      const spec = await loadSpec(h, t)
+      const problems = []
+      const seen = new Set()
+      for (const [p, methods] of Object.entries(spec?.paths || {})) {
+        for (const [m, op] of Object.entries(methods || {})) {
+          if (!['get', 'post', 'put', 'patch', 'delete'].includes(m)) continue
+          const key = `${m.toUpperCase()} ${normPath(p)}`
+          if (key in responsesTable.meta.hostSpecific) continue // 确属宿主能力差异，各自如实声明
+          const want = responsesTable.operations[key]
+          if (!want) continue // 宿主私有扩展（不在家族表内），不约束
+          seen.add(key)
+          const got = Object.keys(op?.responses || {}).sort()
+          if (JSON.stringify(got) !== JSON.stringify(want)) problems.push(`${key}：契约=${JSON.stringify(want)} 实际=${JSON.stringify(got)}`)
+        }
+      }
+      const missing = Object.keys(responsesTable.operations).filter((k) => !seen.has(k))
+      if (missing.length) problems.push(`未声明的家族操作 ${missing.length} 条：${missing.sort().join(', ')}`)
+      t.ok(problems.length === 0, `OpenAPI 声明响应码与契约表不一致 ${problems.length} 处：\n  ${problems.join('\n  ')}`)
     },
   },
 ]

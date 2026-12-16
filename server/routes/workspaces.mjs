@@ -18,11 +18,11 @@ function saveRegistry(dataDir, reg) {
   writeFileSync(path.join(dataDir, REGISTRY_FILE), JSON.stringify(reg, null, 2))
 }
 
-/** 派生工作区列表：会话分组 + 注册表登记项 + config.workspaces 声明项。
+/** 派生工作区列表（GET /workspaces 与 /system/status 的 workspacesCount 共用）：会话分组 + 注册表登记项 + config.workspaces 声明项。
  * ⚠️ 过滤服务数据目录与文件系统根：它们是运行时产物/无意义目录，不是可导入的项目
  * （数据目录会因无 cwd 会话兜底而出现在列表里，曾以「zcode-web-service」之名冒充同名项目，
  * 误导 Web 端导入选错路径——真实项目在仓库目录，见 config.workspaces 声明）。 */
-async function deriveWorkspaces(engine, dataDir, cfg) {
+export async function deriveWorkspaces(engine, dataDir, cfg) {
   const sessions = await engine.listSessions({}).catch(() => [])
   const reg = loadRegistry(dataDir)
   const dataDirAbs = path.resolve(dataDir) + path.sep

@@ -64,8 +64,8 @@ export class FakeEngine extends EventEmitter {
 
   // ---------- 会话生命周期 ----------
 
-  async createSession({ workspacePath, mode, model, thoughtLevel, title, sessionId } = {}) {
-    this.fake.calls.push({ method: 'createSession', args: [{ workspacePath, mode, model, thoughtLevel, title, sessionId }] })
+  async createSession({ workspacePath, mode, model, thoughtLevel, title, sessionId, systemPrompt } = {}) {
+    this.fake.calls.push({ method: 'createSession', args: [{ workspacePath, mode, model, thoughtLevel, title, sessionId, systemPrompt }] })
     if (!workspacePath) throw new FakeEngineError('workspacePath is required', { code: 'INVALID_PARAMS' })
     const effective = MODES.has(mode) ? mode : 'default'
     const now = Date.now()
